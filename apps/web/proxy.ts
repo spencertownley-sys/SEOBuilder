@@ -22,6 +22,8 @@ export function proxy(req: NextRequest) {
   }
 
   const landing = process.env.SITE_MODE === "landing" || LANDING_HOSTS.has(host);
+  // The landing page lives on its own domain; send the duplicate on the app host there.
+  if (!landing && host === "mentionful.com" && pathname === "/better") return NextResponse.redirect("https://betterseobuilder.com/", 308);
   if (!landing) return NextResponse.next();
 
   if (pathname === "/") return NextResponse.rewrite(new URL("/better", req.url));
