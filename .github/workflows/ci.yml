@@ -1,0 +1,49 @@
+# Checks only: install, typecheck, test, build. Railway deploys on push to main by itself;
+# this workflow never deploys. Turn on "Wait for CI" in Railway to gate deploys on it.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: seobuilder_test
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres@127.0.0.1:54329/seobuilder_test
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Web and platform type-check against the built core/platform packages.
+      - name: Build engine packages
+        run: npm run build -w @seobuilder/core && npm run build -w @seobuilder/platform
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build -w @seobuilder/web
