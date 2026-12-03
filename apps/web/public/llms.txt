@@ -1,0 +1,25 @@
+# Mentionful
+
+> Mentionful is a free SEO and AI visibility audit for small businesses and site owners. Paste a website and get a health check for Google, a readiness check for AI assistants (ChatGPT, Claude, Gemini, Perplexity), and a ranked, plain-English list of the fixes that matter most. Free accounts add weekly re-crawls, change tracking, competitor comparisons, and tracking of what AI assistants say about you.
+
+Mentionful is also marketed as Better SEO Builder at https://betterseobuilder.com. Both point to the same product.
+
+## Product
+
+- [Free SEO + AI visibility audit](https://mentionful.com/): run an audit on any public website, no account needed
+- [Create a free account](https://mentionful.com/signup): save a site and track it every week
+- [Better SEO Builder](https://betterseobuilder.com/): product overview and walkthrough
+
+## What the audit checks
+
+- Technical health: broken links, titles, headings, redirects, sitemap, page speed
+- AI visibility: whether AI crawlers can read the site (robots.txt and llms.txt), structured data, and whether AI answers mention and cite the business
+- Action plan: every finding becomes a task with why it matters, how to fix it, and a drafted fix where possible
+
+## Crawler
+
+Mentionful's crawler identifies itself as SEOBuilderBot and obeys robots.txt.
+
+## Notes
+
+Scores and impact are estimates, not guarantees of rankings or AI citations.

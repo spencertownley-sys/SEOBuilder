@@ -1,14 +1,28 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import Link from "next/link";
 import { logOutAction } from "@/app/actions";
 import { currentUser } from "@/lib/session";
+import { BRAND, DESCRIPTION, THEME_COLOR } from "@/lib/site";
+
+const OG_IMAGE = { url: "/og.jpg", width: 1200, height: 630, alt: "Mentionful: be found by people and by AI." };
 
 export const metadata: Metadata = {
   title: { default: "Mentionful: be found by people and by AI", template: "%s · Mentionful" },
-  description:
-    "A free SEO + AI visibility audit with a ranked, plain-English fix list, plus weekly tracking of how ChatGPT, Claude, Gemini and Perplexity talk about you.",
-  openGraph: { siteName: "Mentionful", type: "website" },
+  description: DESCRIPTION,
+  applicationName: BRAND,
+  openGraph: { siteName: BRAND, type: "website", images: [OG_IMAGE] },
+  twitter: { card: "summary_large_image", images: [OG_IMAGE.url] },
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "32x32" },
+      { url: "/favicon.svg", type: "image/svg+xml" },
+    ],
+    apple: { url: "/apple-touch-icon.png", sizes: "180x180" },
+  },
+  manifest: "/manifest.webmanifest",
 };
+
+export const viewport: Viewport = { themeColor: THEME_COLOR };
 
 export default async function MainLayout({ children }: { children: React.ReactNode }) {
   const user = await currentUser().catch(() => null);

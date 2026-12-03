@@ -26,7 +26,7 @@ export function proxy(req: NextRequest) {
 
   if (pathname === "/") return NextResponse.rewrite(new URL("/better", req.url));
   if (pathname === "/better") return NextResponse.redirect(new URL("/", req.url), 308);
-  if (pathname.startsWith("/better/") || pathname === "/api/health" || pathname === "/robots.txt") return NextResponse.next();
+  if (pathname.startsWith("/better/") || pathname === "/api/health" || pathname === "/robots.txt" || pathname === "/sitemap.xml" || pathname === "/llms.txt") return NextResponse.next();
   return NextResponse.redirect(`${APP_URL}${pathname}${search}`, 308);
 }
 
