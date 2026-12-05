@@ -41,10 +41,15 @@ const MINUTE = 60_000;
 export const AUTH_LIMITS = {
   /** Every login attempt from one IP. */
   logInPerIp: { limit: 5, windowMs: MINUTE },
-  /** Failed logins for one email, from anywhere (slows password guessing across IPs). */
-  failedLogInsPerEmail: { limit: 10, windowMs: 60 * MINUTE },
+  /**
+   * Failed logins for one email from one IP. The strict limit: it stops guessing from any one
+   * place, but a stranger hitting it doesn't lock the owner out from their own IP.
+   */
+  failedLogInsPerEmailAndIp: { limit: 10, windowMs: 60 * MINUTE },
+  /** Failed logins for one email from all IPs together: a looser cap on distributed guessing. */
+  failedLogInsPerEmail: { limit: 50, windowMs: 60 * MINUTE },
   /** Signups that pass input validation, per IP. */
-  signUpPerIp: { limit: 3, windowMs: 60 * MINUTE },
+  signUpPerIp: { limit: 5, windowMs: 60 * MINUTE },
 } as const;
 const limiter = (name: keyof typeof AUTH_LIMITS) => namedLimiter(`auth:${name}`, AUTH_LIMITS[name].limit, AUTH_LIMITS[name].windowMs);
 
@@ -75,22 +80,29 @@ export async function signUp(emailRaw: string, password: string, ipKey: string):
 
 export async function logIn(emailRaw: string, password: string, ipKey: string): Promise<User> {
   const email = normalizeEmail(emailRaw);
-  // Limiter key for this email. Capped at the longest email signUp accepts, so junk input can't
+  // Limiter keys for this email. Capped at the longest email signUp accepts, so junk input can't
   // make huge in-memory keys; no account can match anything longer anyway.
   const emailKey = email.slice(0, 254);
-  // Same message for both limits, so it doesn't reveal whether an email is being targeted.
-  const forEmail = limiter("failedLogInsPerEmail").check(emailKey);
-  if (!forEmail.ok) throw tooMany("login", forEmail.retryAfterSeconds);
+  const pairKey = `${ipKey}|${emailKey}`;
+  // One message for every limit, and the same for existing and unknown emails, so it reveals
+  // neither which limit was hit nor whether an account exists.
+  for (const [name, key] of [["failedLogInsPerEmailAndIp", pairKey], ["failedLogInsPerEmail", emailKey]] as const) {
+    const decision = limiter(name).check(key);
+    if (!decision.ok) throw tooMany("login", decision.retryAfterSeconds);
+  }
   const perIp = limiter("logInPerIp").consume(ipKey);
   if (!perIp.ok) throw tooMany("login", perIp.retryAfterSeconds);
 
   const row = await one<User & { password_hash: string }>("select id, email, password_hash from users where email = $1", [email]);
   const ok = await verifyPassword(password, row?.password_hash ?? DUMMY_HASH);
   if (!row || !ok) {
+    limiter("failedLogInsPerEmailAndIp").consume(pairKey);
     limiter("failedLogInsPerEmail").consume(emailKey);
     throw new AuthError("That email and password don't match.");
   }
-  limiter("failedLogInsPerEmail").reset(emailKey);
+  // A success clears this IP's strikes for the account. The all-IPs count is left to expire, so
+  // the owner logging in doesn't hand a distributed guesser a fresh budget.
+  limiter("failedLogInsPerEmailAndIp").reset(pairKey);
   return { id: row.id, email: row.email };
 }
 

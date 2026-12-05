@@ -47,27 +47,60 @@ describe("auth", () => {
     await expect(P.signUp("c@example.com", "short", IP)).rejects.toThrow(/at least 8/);
   });
 
-  it("throttles logins per IP (5/min) and failed logins per email (10/hour)", async () => {
-    const tooMany = /Too many login attempts\. Please wait (a minute|\d+ minutes|an hour) and try again\./;
+  const tooMany = /Too many login attempts\. Please wait (a minute|\d+ minutes|an hour) and try again\./;
+  // The 5/min per-IP limit would otherwise stop a single-IP test before the per-account limits.
+  const clearPerIpWindow = () => P.namedLimiter("auth:logInPerIp", P.AUTH_LIMITS.logInPerIp.limit, P.AUTH_LIMITS.logInPerIp.windowMs).reset();
+
+  it("throttles every login attempt per IP (5/min)", async () => {
     for (let i = 0; i < P.AUTH_LIMITS.logInPerIp.limit; i++) {
       await expect(P.logIn("bob@example.com", "wrong password", "203.0.113.50")).rejects.toThrow(/don't match/);
     }
     // Even the right password is refused from that IP until the window passes...
     await expect(P.logIn("bob@example.com", "another long password", "203.0.113.50")).rejects.toThrow(tooMany);
     await expect(P.logIn("bob@example.com", "another long password", "203.0.113.50")).rejects.toBeInstanceOf(P.RateLimitError);
-    // ...but bob can still log in from elsewhere, which clears his failed-login count.
+    // ...but bob can still log in from elsewhere.
     expect((await P.logIn("bob@example.com", "another long password", "198.51.100.50")).id).toBe(bob.id);
-
-    // Guessing one account's password across many IPs stops after 10 failures.
-    for (let i = 0; i < P.AUTH_LIMITS.failedLogInsPerEmail.limit; i++) {
-      await expect(P.logIn("Bob@Example.com ", "wrong password", `198.18.0.${i + 1}`)).rejects.toThrow(/don't match/);
-    }
-    await expect(P.logIn("bob@example.com", "another long password", "198.18.1.1")).rejects.toThrow(tooMany);
-    // Other accounts are unaffected.
-    expect((await P.logIn("alice@example.com", "correct horse battery", "198.18.1.1")).id).toBe(alice.id);
   });
 
-  it("throttles signups per IP (3/hour); invalid input doesn't count", async () => {
+  it("locks an attacker's IP out of one account (10 failed/hour) while the owner still logs in from theirs", async () => {
+    const attacker = "203.0.113.66";
+    for (let i = 0; i < P.AUTH_LIMITS.failedLogInsPerEmailAndIp.limit; i++) {
+      if (i % P.AUTH_LIMITS.logInPerIp.limit === 0) clearPerIpWindow();
+      await expect(P.logIn("Bob@Example.com ", "wrong password", attacker)).rejects.toThrow(/don't match/);
+    }
+    clearPerIpWindow();
+    // The attacker's IP is now locked for bob, even with the right password...
+    await expect(P.logIn("bob@example.com", "another long password", attacker)).rejects.toThrow(tooMany);
+    // ...with the same message for an account that doesn't exist, after the same number of tries.
+    for (let i = 0; i < P.AUTH_LIMITS.failedLogInsPerEmailAndIp.limit; i++) {
+      if (i % P.AUTH_LIMITS.logInPerIp.limit === 0) clearPerIpWindow();
+      await expect(P.logIn("ghost@example.com", "wrong password", attacker)).rejects.toThrow(/don't match/);
+    }
+    clearPerIpWindow();
+    await expect(P.logIn("ghost@example.com", "wrong password", attacker)).rejects.toThrow(tooMany);
+    // The owner, from their own IP, is unaffected.
+    expect((await P.logIn("bob@example.com", "another long password", "198.51.100.66")).id).toBe(bob.id);
+    // A success clears only that IP's strikes: the owner's IP had a few failures, then logs in fine.
+    for (let i = 0; i < 3; i++) await expect(P.logIn("alice@example.com", "typo password", "198.51.100.67")).rejects.toThrow(/don't match/);
+    expect((await P.logIn("alice@example.com", "correct horse battery", "198.51.100.67")).id).toBe(alice.id);
+  });
+
+  it("still caps distributed guessing across IPs (50 failed/hour per email)", async () => {
+    for (let i = 0; i < P.AUTH_LIMITS.failedLogInsPerEmail.limit; i++) {
+      await expect(P.logIn("bob@example.com", "wrong password", `198.18.${i >> 4}.${(i % 16) + 1}`)).rejects.toThrow(/don't match/);
+    }
+    // No single IP hit its per-pair limit, but the account-wide cap now refuses everyone...
+    await expect(P.logIn("bob@example.com", "another long password", "198.18.200.1")).rejects.toThrow(tooMany);
+    // ...the same way for an unknown email under the same attack.
+    for (let i = 0; i < P.AUTH_LIMITS.failedLogInsPerEmail.limit; i++) {
+      await expect(P.logIn("nobody@example.com", "wrong password", `198.19.${i >> 4}.${(i % 16) + 1}`)).rejects.toThrow(/don't match/);
+    }
+    await expect(P.logIn("nobody@example.com", "wrong password", "198.19.200.1")).rejects.toThrow(tooMany);
+    // Other accounts are unaffected.
+    expect((await P.logIn("alice@example.com", "correct horse battery", "198.18.200.1")).id).toBe(alice.id);
+  });
+
+  it("throttles signups per IP (5/hour); invalid input doesn't count", async () => {
     const ip = "203.0.113.60";
     await expect(P.signUp("not-an-email", "long enough pw", ip)).rejects.toThrow(/valid email/);
     for (let i = 0; i < P.AUTH_LIMITS.signUpPerIp.limit; i++) await P.signUp(`spam${i}@example.com`, "long enough pw", ip);

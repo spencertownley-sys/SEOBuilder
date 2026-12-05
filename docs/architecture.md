@@ -122,9 +122,12 @@ within 10 minutes reuses the fresh report. These counts come from the `jobs` tab
 across restarts and instances.
 
 **Login and signup throttles** (`packages/platform/src/rate-limit.ts`, limits in `auth.ts`):
-5 login attempts per IP per minute, 10 failed logins per email per hour (cleared by a successful
-login), and 3 signups per IP per hour (input that fails validation doesn't count). A blocked
-attempt shows "Too many ... attempts. Please wait N minutes and try again." on the form. These
+5 login attempts per IP per minute; 10 failed logins per email from one IP per hour (cleared when
+that IP logs in successfully), so a stranger can lock only their own IP out of an account, never
+the owner's; 50 failed logins per email per hour across all IPs, as a looser cap on distributed
+guessing; and 5 signups per IP per hour (input that fails validation doesn't count). Every login
+limit shows the same "Too many login attempts. Please wait N minutes and try again.", for real
+and unknown emails alike, so it reveals nothing about which accounts exist. These
 counters are an in-memory sliding window: fine for the single `web` instance, reset on each
 deploy, and **per instance**, so running more than one replica needs a shared store (a Postgres
 table like `jobs`, or Redis). Password reset doesn't exist yet; when it lands, throttle it the
