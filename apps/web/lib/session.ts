@@ -1,6 +1,6 @@
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { SESSION_DAYS, userFromSession, type User } from "@seobuilder/platform";
+import { clientIpFromHeaders, ipBucket, SESSION_DAYS, userFromSession, type User } from "@seobuilder/platform";
 
 export const SESSION_COOKIE = "sb_session";
 
@@ -26,8 +26,11 @@ export async function setSessionCookie(token: string): Promise<void> {
   });
 }
 
-/** Client IP for rate limiting. Railway's edge sets X-Forwarded-For; the first entry is the client. */
+/**
+ * Rate-limit bucket for the client IP: the first X-Forwarded-For entry written by Railway's
+ * edge (falling back to X-Real-IP), validated, with IPv6 grouped by /64. See
+ * packages/platform/src/rate-limit.ts for why that header is trusted.
+ */
 export async function clientIp(): Promise<string> {
-  const h = await headers();
-  return h.get("x-forwarded-for")?.split(",")[0]?.trim() || h.get("x-real-ip") || "unknown";
+  return ipBucket(clientIpFromHeaders(await headers()));
 }

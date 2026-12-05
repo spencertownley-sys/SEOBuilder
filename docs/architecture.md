@@ -116,8 +116,26 @@ split the worker into its own service when crawl volume needs it.
 
 **Free audits** run as jobs too, so the report page polls instead of holding a request open,
 and every report has a shareable URL. Limits: 6 per client IP per hour (the IP is stored only
-as a salted hash), 25 queued at once, and a repeat of the same URL within 10 minutes reuses the
-fresh report.
+as a salted hash), at most 2 queued or running per client IP (`MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER`,
+so one visitor can't fill the shared queue), 25 queued at once, and a repeat of the same URL
+within 10 minutes reuses the fresh report. These counts come from the `jobs` table, so they hold
+across restarts and instances.
+
+**Login and signup throttles** (`packages/platform/src/rate-limit.ts`, limits in `auth.ts`):
+5 login attempts per IP per minute, 10 failed logins per email per hour (cleared by a successful
+login), and 3 signups per IP per hour (input that fails validation doesn't count). A blocked
+attempt shows "Too many ... attempts. Please wait N minutes and try again." on the form. These
+counters are an in-memory sliding window: fine for the single `web` instance, reset on each
+deploy, and **per instance**, so running more than one replica needs a shared store (a Postgres
+table like `jobs`, or Redis). Password reset doesn't exist yet; when it lands, throttle it the
+same way (per IP and per email).
+
+**Client IP.** Railway's edge writes the connecting address as the first `X-Forwarded-For`
+entry (client-supplied values are dropped; a forged header was not honored in a probe against
+mentionful.com) and also sets `X-Real-IP`. `clientIpFromHeaders` takes the first XFF hop, falls
+back to `X-Real-IP`, ignores anything that isn't an IP address, and `ipBucket` groups IPv6 by
+/64. That is only sound because the app host is reached through Railway's edge alone; if a CDN
+is ever put in front of mentionful.com, switch to its header (e.g. `CF-Connecting-IP`).
 
 **The re-check loop.** A crawl's issues are synced into `tasks` by stable id: statuses carry
 over, issues that disappeared mark their task resolved + done, and a Done task whose issue is

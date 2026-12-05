@@ -1,6 +1,7 @@
 import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { one, q, tx } from "./db.js";
+import { namedLimiter, RateLimitError, waitPhrase } from "./rate-limit.js";
 
 const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, len: number) => Promise<Buffer>;
 
@@ -34,11 +35,30 @@ function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-export async function signUp(emailRaw: string, password: string): Promise<User> {
+// Login/signup throttles (in-process, per instance: see rate-limit.ts). `ipKey` is the
+// caller's rate-limit bucket for the client IP (ipBucket(clientIpFromHeaders(...))).
+const MINUTE = 60_000;
+export const AUTH_LIMITS = {
+  /** Every login attempt from one IP. */
+  logInPerIp: { limit: 5, windowMs: MINUTE },
+  /** Failed logins for one email, from anywhere (slows password guessing across IPs). */
+  failedLogInsPerEmail: { limit: 10, windowMs: 60 * MINUTE },
+  /** Signups that pass input validation, per IP. */
+  signUpPerIp: { limit: 3, windowMs: 60 * MINUTE },
+} as const;
+const limiter = (name: keyof typeof AUTH_LIMITS) => namedLimiter(`auth:${name}`, AUTH_LIMITS[name].limit, AUTH_LIMITS[name].windowMs);
+
+function tooMany(what: string, retryAfterSeconds: number): RateLimitError {
+  return new RateLimitError(`Too many ${what} attempts. Please wait ${waitPhrase(retryAfterSeconds)} and try again.`, retryAfterSeconds);
+}
+
+export async function signUp(emailRaw: string, password: string, ipKey: string): Promise<User> {
   const email = normalizeEmail(emailRaw);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw new AuthError("Enter a valid email address.");
   if (password.length < 8) throw new AuthError("Use a password of at least 8 characters.");
   if (password.length > 200) throw new AuthError("That password is too long.");
+  const perIp = limiter("signUpPerIp").consume(ipKey);
+  if (!perIp.ok) throw tooMany("signup", perIp.retryAfterSeconds);
   const hash = await hashPassword(password);
   return tx(async (c) => {
     const user = await one<User>(
@@ -53,10 +73,21 @@ export async function signUp(emailRaw: string, password: string): Promise<User> 
   });
 }
 
-export async function logIn(emailRaw: string, password: string): Promise<User> {
-  const row = await one<User & { password_hash: string }>("select id, email, password_hash from users where email = $1", [normalizeEmail(emailRaw)]);
+export async function logIn(emailRaw: string, password: string, ipKey: string): Promise<User> {
+  const email = normalizeEmail(emailRaw);
+  // Same message for both limits, so it doesn't reveal whether an email is being targeted.
+  const forEmail = limiter("failedLogInsPerEmail").check(email);
+  if (!forEmail.ok) throw tooMany("login", forEmail.retryAfterSeconds);
+  const perIp = limiter("logInPerIp").consume(ipKey);
+  if (!perIp.ok) throw tooMany("login", perIp.retryAfterSeconds);
+
+  const row = await one<User & { password_hash: string }>("select id, email, password_hash from users where email = $1", [email]);
   const ok = await verifyPassword(password, row?.password_hash ?? DUMMY_HASH);
-  if (!row || !ok) throw new AuthError("That email and password don't match.");
+  if (!row || !ok) {
+    limiter("failedLogInsPerEmail").consume(email);
+    throw new AuthError("That email and password don't match.");
+  }
+  limiter("failedLogInsPerEmail").reset(email);
   return { id: row.id, email: row.email };
 }
 

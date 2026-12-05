@@ -1,6 +1,6 @@
 // Integration tests against a real Postgres (TEST_DATABASE_URL) and the core fixture site.
 import type { Server } from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Engine } from "@seobuilder/core";
 import { FILES, startSite } from "../../core/test/site.fixture.js";
 
@@ -22,8 +22,8 @@ beforeAll(async () => {
   await P.q("create schema public");
   await P.migrate();
   ({ server, origin } = await startSite());
-  alice = await P.signUp("Alice@Example.com", "correct horse battery");
-  bob = await P.signUp("bob@example.com", "another long password");
+  alice = await P.signUp("Alice@Example.com", "correct horse battery", "192.0.2.1");
+  bob = await P.signUp("bob@example.com", "another long password", "192.0.2.2");
 });
 afterAll(async () => {
   P.startBackgroundWorker().stop();
@@ -31,16 +31,49 @@ afterAll(async () => {
   await P.closePool();
 });
 
+const IP = "192.0.2.10";
+
 describe("auth", () => {
+  beforeEach(() => P.resetRateLimits());
+
   it("logs in with the right password only, case-insensitively by email", async () => {
-    expect((await P.logIn("alice@example.com", "correct horse battery")).id).toBe(alice.id);
-    await expect(P.logIn("alice@example.com", "wrong password")).rejects.toThrow(/don't match/);
-    await expect(P.logIn("nobody@example.com", "whatever123")).rejects.toThrow(/don't match/);
+    expect((await P.logIn("alice@example.com", "correct horse battery", IP)).id).toBe(alice.id);
+    await expect(P.logIn("alice@example.com", "wrong password", IP)).rejects.toThrow(/don't match/);
+    await expect(P.logIn("nobody@example.com", "whatever123", IP)).rejects.toThrow(/don't match/);
   });
 
   it("rejects duplicates and weak passwords", async () => {
-    await expect(P.signUp("alice@example.com", "something long")).rejects.toThrow(/already exists/);
-    await expect(P.signUp("c@example.com", "short")).rejects.toThrow(/at least 8/);
+    await expect(P.signUp("alice@example.com", "something long", IP)).rejects.toThrow(/already exists/);
+    await expect(P.signUp("c@example.com", "short", IP)).rejects.toThrow(/at least 8/);
+  });
+
+  it("throttles logins per IP (5/min) and failed logins per email (10/hour)", async () => {
+    const tooMany = /Too many login attempts\. Please wait (a minute|\d+ minutes|an hour) and try again\./;
+    for (let i = 0; i < P.AUTH_LIMITS.logInPerIp.limit; i++) {
+      await expect(P.logIn("bob@example.com", "wrong password", "203.0.113.50")).rejects.toThrow(/don't match/);
+    }
+    // Even the right password is refused from that IP until the window passes...
+    await expect(P.logIn("bob@example.com", "another long password", "203.0.113.50")).rejects.toThrow(tooMany);
+    await expect(P.logIn("bob@example.com", "another long password", "203.0.113.50")).rejects.toBeInstanceOf(P.RateLimitError);
+    // ...but bob can still log in from elsewhere, which clears his failed-login count.
+    expect((await P.logIn("bob@example.com", "another long password", "198.51.100.50")).id).toBe(bob.id);
+
+    // Guessing one account's password across many IPs stops after 10 failures.
+    for (let i = 0; i < P.AUTH_LIMITS.failedLogInsPerEmail.limit; i++) {
+      await expect(P.logIn("Bob@Example.com ", "wrong password", `198.18.0.${i + 1}`)).rejects.toThrow(/don't match/);
+    }
+    await expect(P.logIn("bob@example.com", "another long password", "198.18.1.1")).rejects.toThrow(tooMany);
+    // Other accounts are unaffected.
+    expect((await P.logIn("alice@example.com", "correct horse battery", "198.18.1.1")).id).toBe(alice.id);
+  });
+
+  it("throttles signups per IP (3/hour); invalid input doesn't count", async () => {
+    const ip = "203.0.113.60";
+    await expect(P.signUp("not-an-email", "long enough pw", ip)).rejects.toThrow(/valid email/);
+    for (let i = 0; i < P.AUTH_LIMITS.signUpPerIp.limit; i++) await P.signUp(`spam${i}@example.com`, "long enough pw", ip);
+    await expect(P.signUp("spam9@example.com", "long enough pw", ip)).rejects.toThrow(/Too many signup attempts/);
+    expect(await P.one("select 1 from users where email = 'spam9@example.com'")).toBeUndefined();
+    await P.signUp("legit@example.com", "long enough pw", "198.51.100.60");
   });
 
   it("issues sessions that resolve to the user and can be revoked", async () => {
@@ -169,12 +202,36 @@ describe("AI visibility runs", () => {
 describe("public audits", () => {
   it("rate-limits per requester and reuses fresh reports", async () => {
     const ids = new Set<string>();
-    for (let i = 0; i < P.PUBLIC_AUDITS_PER_HOUR; i++) ids.add(await P.requestPublicAudit(`${origin}/?v=${i}`, "203.0.113.9"));
+    for (let i = 0; i < P.PUBLIC_AUDITS_PER_HOUR; i++) {
+      const id = await P.requestPublicAudit(`${origin}/?v=${i}`, "203.0.113.9");
+      ids.add(id);
+      await P.q("update jobs set status = 'done' where id = $1", [id]); // finished, so the active cap doesn't apply
+    }
     expect(ids.size).toBe(P.PUBLIC_AUDITS_PER_HOUR);
     await expect(P.requestPublicAudit(`${origin}/?v=99`, "203.0.113.9")).rejects.toThrow(/last hour/);
     const again = await P.requestPublicAudit(`${origin}/?v=0`, "198.51.100.1");
     expect(ids.has(again)).toBe(true);
     await expect(P.requestPublicAudit("not a url", "198.51.100.1")).rejects.toThrow(/website address/);
+  });
+
+  it("caps active free audits per requester so one IP can't fill the global queue", async () => {
+    await P.q("delete from jobs where kind = 'public_audit'");
+    const hog = "203.0.113.70";
+    const mine: string[] = [];
+    for (let i = 0; i < P.MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER; i++) mine.push(await P.requestPublicAudit(`${origin}/?hog=${i}`, hog));
+    await expect(P.requestPublicAudit(`${origin}/?hog=99`, hog)).rejects.toThrow(/already have 2 free audits running/);
+    await expect(P.requestPublicAudit(`${origin}/?hog=99`, hog)).rejects.toBeInstanceOf(P.RateLimitError);
+    const [{ n }] = (await P.q<{ n: number }>("select count(*)::int as n from jobs where kind = 'public_audit'")) as [{ n: number }];
+    expect(n).toBe(P.MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER);
+
+    // Everyone else still gets in.
+    expect(await P.requestPublicAudit(`${origin}/?other=1`, "198.51.100.70")).toMatch(/^[0-9a-f-]{36}$/);
+
+    // A running job still counts; once one finishes, the requester can start another.
+    await P.q("update jobs set status = 'running' where id = $1", [mine[0]]);
+    await expect(P.requestPublicAudit(`${origin}/?hog=99`, hog)).rejects.toThrow(/already have/);
+    await P.q("update jobs set status = 'done' where id = $1", [mine[0]]);
+    expect(await P.requestPublicAudit(`${origin}/?hog=99`, hog)).toMatch(/^[0-9a-f-]{36}$/);
   });
 
   it("runs end to end through the background worker", async () => {

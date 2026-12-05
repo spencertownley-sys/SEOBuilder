@@ -11,6 +11,7 @@ export * from "./audits.js";
 export * from "./geo.js";
 export * from "./jobs.js";
 export * from "./public.js";
+export * from "./rate-limit.js";
 
 export const HANDLERS: Record<JobKind, Handler> = {
   public_audit: (job, progress) => runPublicAudit(job.payload.url!, progress),

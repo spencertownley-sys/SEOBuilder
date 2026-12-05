@@ -2,13 +2,15 @@ import { createHash } from "node:crypto";
 import type { PublicAuditResult } from "./audits.js";
 import { one } from "./db.js";
 import { enqueue, getJob } from "./jobs.js";
+import { RateLimitError } from "./rate-limit.js";
 import { InputError, normalizeSiteUrl } from "./sites.js";
 
 // Free audit limits: each request is up to 50 page fetches plus a PageSpeed call.
 export const PUBLIC_AUDITS_PER_HOUR = Number(process.env.PUBLIC_AUDITS_PER_HOUR ?? 6);
 export const MAX_QUEUED_PUBLIC_AUDITS = Number(process.env.MAX_QUEUED_PUBLIC_AUDITS ?? 25);
-
-export class RateLimitError extends Error {}
+// Queued + running free audits one requester may have at once, so a single IP can't fill the
+// global queue and lock everyone else out of the free audit.
+export const MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER = Number(process.env.MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER ?? 2);
 
 export function hashRequester(ip: string): string {
   return createHash("sha256")
@@ -17,6 +19,7 @@ export function hashRequester(ip: string): string {
     .slice(0, 32);
 }
 
+/** `ip` is the client's rate-limit bucket (ipBucket(clientIpFromHeaders(...))); only its salted hash is stored. */
 export async function requestPublicAudit(rawUrl: string, ip: string): Promise<string> {
   const url = normalizeSiteUrl(rawUrl).toString();
   const requester = hashRequester(ip);
@@ -25,6 +28,13 @@ export async function requestPublicAudit(rawUrl: string, ip: string): Promise<st
     [requester],
   );
   if ((recent?.n ?? 0) >= PUBLIC_AUDITS_PER_HOUR) throw new RateLimitError(`You've run ${PUBLIC_AUDITS_PER_HOUR} free audits in the last hour. Try again later, or sign up to save sites.`);
+  const active = await one<{ n: number }>(
+    "select count(*)::int as n from jobs where kind = 'public_audit' and requester_hash = $1 and status in ('queued','running')",
+    [requester],
+  );
+  if ((active?.n ?? 0) >= MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER) {
+    throw new RateLimitError(`You already have ${MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER} free audits running. Wait for one to finish, then try again.`);
+  }
   const queued = await one<{ n: number }>("select count(*)::int as n from jobs where kind = 'public_audit' and status in ('queued','running')");
   if ((queued?.n ?? 0) >= MAX_QUEUED_PUBLIC_AUDITS) throw new RateLimitError("We're running a lot of audits right now. Please try again in a few minutes.");
   // Reuse a fresh report of the same URL rather than crawling it again.
