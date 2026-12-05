@@ -7,6 +7,10 @@ export function pool(): pg.Pool {
   if (!g.__seobuilderPool) {
     if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is not set");
     g.__seobuilderPool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+    // An idle client whose connection drops (Postgres restart, failover) emits 'error' on the
+    // pool; with no listener that crashes the process. Log it instead: the pool discards that
+    // client and the next query opens a new connection.
+    g.__seobuilderPool.on("error", (err) => console.error("[db] idle client error:", err.message));
   }
   return g.__seobuilderPool;
 }
