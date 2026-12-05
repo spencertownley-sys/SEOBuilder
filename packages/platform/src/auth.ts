@@ -75,8 +75,11 @@ export async function signUp(emailRaw: string, password: string, ipKey: string):
 
 export async function logIn(emailRaw: string, password: string, ipKey: string): Promise<User> {
   const email = normalizeEmail(emailRaw);
+  // Limiter key for this email. Capped at the longest email signUp accepts, so junk input can't
+  // make huge in-memory keys; no account can match anything longer anyway.
+  const emailKey = email.slice(0, 254);
   // Same message for both limits, so it doesn't reveal whether an email is being targeted.
-  const forEmail = limiter("failedLogInsPerEmail").check(email);
+  const forEmail = limiter("failedLogInsPerEmail").check(emailKey);
   if (!forEmail.ok) throw tooMany("login", forEmail.retryAfterSeconds);
   const perIp = limiter("logInPerIp").consume(ipKey);
   if (!perIp.ok) throw tooMany("login", perIp.retryAfterSeconds);
@@ -84,10 +87,10 @@ export async function logIn(emailRaw: string, password: string, ipKey: string): 
   const row = await one<User & { password_hash: string }>("select id, email, password_hash from users where email = $1", [email]);
   const ok = await verifyPassword(password, row?.password_hash ?? DUMMY_HASH);
   if (!row || !ok) {
-    limiter("failedLogInsPerEmail").consume(email);
+    limiter("failedLogInsPerEmail").consume(emailKey);
     throw new AuthError("That email and password don't match.");
   }
-  limiter("failedLogInsPerEmail").reset(email);
+  limiter("failedLogInsPerEmail").reset(emailKey);
   return { id: row.id, email: row.email };
 }
 

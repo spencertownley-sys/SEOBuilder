@@ -72,6 +72,23 @@ describe("SlidingWindowLimiter", () => {
     expect(l.size).toBe(1);
   });
 
+  it("drops expired keys as it goes, without waiting to hit the cap", () => {
+    const c = clock();
+    const l = new SlidingWindowLimiter(5, 1000, { now: c.now, maxKeys: 100 });
+    for (let i = 0; i < 50; i++) l.consume(`k${i}`);
+    c.advance(1000);
+    l.consume("fresh");
+    expect(l.size).toBe(1);
+  });
+
+  it("stays fast and bounded under a flood of unique keys", () => {
+    const l = new SlidingWindowLimiter(1, 60_000, { maxKeys: 1000 });
+    const started = Date.now();
+    for (let i = 0; i < 100_000; i++) l.consume(`ip${i}`);
+    expect(l.size).toBe(1000);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
   it("rejects nonsense limits", () => {
     expect(() => new SlidingWindowLimiter(0, 1000)).toThrow();
     expect(() => new SlidingWindowLimiter(1, 0)).toThrow();
@@ -150,6 +167,10 @@ describe("clientIpFromHeaders", () => {
     expect(clientIpFromHeaders(h({ "x-forwarded-for": "evil, 1.2.3.4", "x-real-ip": "198.51.100.1" }))).toBe(
       "198.51.100.1"
     );
+  });
+
+  it("drops an IPv6 zone id instead of failing", () => {
+    expect(ipBucket(clientIpFromHeaders(h({ "x-forwarded-for": "fe80::1%eth0" })))).toBe("fe80:0000:0000:0000::/64");
   });
 
   it("strips ports and brackets, rejects junk", () => {

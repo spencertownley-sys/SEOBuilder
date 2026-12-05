@@ -30,7 +30,6 @@ export class SlidingWindowLimiter {
   private readonly hits = new Map<string, number[]>();
   private readonly now: () => number;
   private readonly maxKeys: number;
-  private opsSinceSweep = 0;
 
   constructor(
     readonly limit: number,
@@ -86,16 +85,12 @@ export class SlidingWindowLimiter {
   }
 
   private housekeep(now: number): void {
-    if (++this.opsSinceSweep >= 1000 || this.hits.size > this.maxKeys) {
-      this.opsSinceSweep = 0;
-      const cutoff = now - this.windowMs;
-      for (const [key, list] of this.hits) {
-        if ((list[list.length - 1] ?? 0) <= cutoff) this.hits.delete(key);
-      }
-    }
-    // Still too many live keys: drop the least recently used.
-    for (const key of this.hits.keys()) {
-      if (this.hits.size <= this.maxKeys) break;
+    // Map order is last-hit order, so expired keys always form a prefix: drop that prefix, then
+    // the least recently used live keys while over the cap. Amortised O(1) per hit, so a flood of
+    // unique keys can't make each request scan the whole map.
+    const cutoff = now - this.windowMs;
+    for (const [key, list] of this.hits) {
+      if (this.hits.size <= this.maxKeys && (list[list.length - 1] ?? 0) > cutoff) break;
       this.hits.delete(key);
     }
   }
@@ -205,6 +200,7 @@ function parseIp(raw: string | null | undefined): string | null {
   const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(value);
   if (bracketed) value = bracketed[1]!;
   else if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(value)) value = value.slice(0, value.lastIndexOf(":"));
+  value = value.replace(/%.*$/, ""); // IPv6 zone id ("fe80::1%eth0") would break ipBucket
   return isIP(value) ? value : null;
 }
 
