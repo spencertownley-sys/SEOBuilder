@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { PublicAuditResult } from "./audits.js";
-import { one } from "./db.js";
+import { one, tx } from "./db.js";
 import { enqueue, getJob } from "./jobs.js";
 import { RateLimitError } from "./rate-limit.js";
 import { InputError, normalizeSiteUrl } from "./sites.js";
@@ -23,27 +23,36 @@ export function hashRequester(ip: string): string {
 export async function requestPublicAudit(rawUrl: string, ip: string): Promise<string> {
   const url = normalizeSiteUrl(rawUrl).toString();
   const requester = hashRequester(ip);
-  const recent = await one<{ n: number }>(
-    "select count(*)::int as n from jobs where kind = 'public_audit' and requester_hash = $1 and created_at > now() - interval '1 hour'",
-    [requester],
-  );
-  if ((recent?.n ?? 0) >= PUBLIC_AUDITS_PER_HOUR) throw new RateLimitError(`You've run ${PUBLIC_AUDITS_PER_HOUR} free audits in the last hour. Try again later, or sign up to save sites.`);
-  const active = await one<{ n: number }>(
-    "select count(*)::int as n from jobs where kind = 'public_audit' and requester_hash = $1 and status in ('queued','running')",
-    [requester],
-  );
-  if ((active?.n ?? 0) >= MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER) {
-    throw new RateLimitError(`You already have ${MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER} free audits running. Wait for one to finish, then try again.`);
-  }
-  const queued = await one<{ n: number }>("select count(*)::int as n from jobs where kind = 'public_audit' and status in ('queued','running')");
-  if ((queued?.n ?? 0) >= MAX_QUEUED_PUBLIC_AUDITS) throw new RateLimitError("We're running a lot of audits right now. Please try again in a few minutes.");
-  // Reuse a fresh report of the same URL rather than crawling it again.
-  const existing = await one<{ id: string }>(
-    "select id from jobs where kind = 'public_audit' and payload->>'url' = $1 and status <> 'failed' and created_at > now() - interval '10 minutes' order by created_at desc limit 1",
-    [url],
-  );
-  if (existing) return existing.id;
-  return enqueue("public_audit", { url }, { requesterHash: requester });
+  // The checks below count rows and then insert one. Hold a per-requester transaction lock so
+  // parallel requests from one visitor run them one at a time and can't all pass the per-visitor
+  // caps (other visitors don't wait on it).
+  return tx(async (c) => {
+    await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`public_audit:${requester}`]);
+    const recent = await one<{ n: number }>(
+      "select count(*)::int as n from jobs where kind = 'public_audit' and requester_hash = $1 and created_at > now() - interval '1 hour'",
+      [requester],
+      c,
+    );
+    if ((recent?.n ?? 0) >= PUBLIC_AUDITS_PER_HOUR) throw new RateLimitError(`You've run ${PUBLIC_AUDITS_PER_HOUR} free audits in the last hour. Try again later, or sign up to save sites.`);
+    const active = await one<{ n: number }>(
+      "select count(*)::int as n from jobs where kind = 'public_audit' and requester_hash = $1 and status in ('queued','running')",
+      [requester],
+      c,
+    );
+    if ((active?.n ?? 0) >= MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER) {
+      throw new RateLimitError(`You already have ${MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER} free audits running. Wait for one to finish, then try again.`);
+    }
+    const queued = await one<{ n: number }>("select count(*)::int as n from jobs where kind = 'public_audit' and status in ('queued','running')", [], c);
+    if ((queued?.n ?? 0) >= MAX_QUEUED_PUBLIC_AUDITS) throw new RateLimitError("We're running a lot of audits right now. Please try again in a few minutes.");
+    // Reuse a fresh report of the same URL rather than crawling it again.
+    const existing = await one<{ id: string }>(
+      "select id from jobs where kind = 'public_audit' and payload->>'url' = $1 and status <> 'failed' and created_at > now() - interval '10 minutes' order by created_at desc limit 1",
+      [url],
+      c,
+    );
+    if (existing) return existing.id;
+    return enqueue("public_audit", { url }, { requesterHash: requester }, c);
+  });
 }
 
 export type PublicReport =

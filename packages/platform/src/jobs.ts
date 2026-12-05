@@ -2,7 +2,7 @@
 // and prompt runs. Runs inside the web process; several processes can share the queue safely.
 
 import { availableEngines } from "@seobuilder/core";
-import { one, q } from "./db.js";
+import { one, q, type Db } from "./db.js";
 
 export type JobKind = "public_audit" | "site_crawl" | "prompt_run" | "competitor_audit";
 
@@ -23,10 +23,11 @@ export interface JobRow {
 const MAX_ATTEMPTS = 2;
 const STALE_MINUTES = 20;
 
-export async function enqueue(kind: JobKind, payload: Record<string, string>, opts: { delaySeconds?: number; requesterHash?: string } = {}): Promise<string> {
+export async function enqueue(kind: JobKind, payload: Record<string, string>, opts: { delaySeconds?: number; requesterHash?: string } = {}, db?: Db): Promise<string> {
   const row = await one<{ id: string }>(
     "insert into jobs (kind, payload, run_after, requester_hash) values ($1, $2, now() + make_interval(secs => $3), $4) returning id",
     [kind, JSON.stringify(payload), opts.delaySeconds ?? 0, opts.requesterHash ?? null],
+    db,
   );
   return row!.id;
 }

@@ -234,6 +234,19 @@ describe("public audits", () => {
     expect(await P.requestPublicAudit(`${origin}/?hog=99`, hog)).toMatch(/^[0-9a-f-]{36}$/);
   });
 
+  it("holds the per-requester cap under parallel requests, and a failed job frees its slot", async () => {
+    await P.q("delete from jobs where kind = 'public_audit'");
+    const burst = "203.0.113.88";
+    const results = await Promise.allSettled(
+      Array.from({ length: 12 }, (_, i) => P.requestPublicAudit(`${origin}/?burst=${i}`, burst)),
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(P.MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER);
+    const { n } = (await P.one<{ n: number }>("select count(*)::int as n from jobs where requester_hash = $1", [P.hashRequester(burst)]))!;
+    expect(n).toBe(P.MAX_ACTIVE_PUBLIC_AUDITS_PER_REQUESTER);
+    await P.q("update jobs set status = 'failed' where requester_hash = $1 and id = (select id from jobs where requester_hash = $1 limit 1)", [P.hashRequester(burst)]);
+    expect(await P.requestPublicAudit(`${origin}/?burst=99`, burst)).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
   it("runs end to end through the background worker", async () => {
     await P.q("delete from jobs where kind = 'public_audit'");
     const id = await P.requestPublicAudit(origin, "192.0.2.50");
